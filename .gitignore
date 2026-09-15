@@ -1,0 +1,15 @@
+.env
+data/
+*.db
+*.db-wal
+*.db-shm
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.mypy_cache/
+node_modules/
+dist/
+.idea/
+*.iml
+.DS_Store
