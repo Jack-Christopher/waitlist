@@ -12,7 +12,6 @@ from app.database import init_db, make_engine, make_session_factory
 from app.routers import auth, host, public
 from app.seed import seed_if_empty
 from app.services.maintenance import expire_stale_called_tickets
-from app.services.whatsapp import AllowAllWhatsAppChecker, HttpWhatsAppChecker
 
 logger = logging.getLogger(__name__)
 
@@ -52,9 +51,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.settings = settings
     application.state.engine = engine
     application.state.SessionLocal = SessionLocal
-    application.state.whatsapp_checker = (
-        HttpWhatsAppChecker() if settings.whatsapp_check_enabled else AllowAllWhatsAppChecker()
-    )
 
     application.add_middleware(
         CORSMiddleware,

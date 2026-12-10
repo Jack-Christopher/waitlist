@@ -18,7 +18,6 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         "restaurant_slug": "demo",
         "restaurant_name": "Casa Demo",
         "restaurant_timezone": "America/Lima",
-        "whatsapp_check_enabled": False,
         "join_max_per_device_hour": 3,
         "join_max_per_ip_hour": 50,
         "call_timeout_seconds": 300,

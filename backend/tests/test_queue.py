@@ -1,5 +1,10 @@
-from fastapi.testclient import TestClient
+import threading
 
+from fastapi.testclient import TestClient
+from sqlalchemy import func, select
+
+from app.models import Job, WaitTicket
+from app.services.tickets import TicketError, call_ticket
 from tests.conftest import auth_header, join
 
 
@@ -48,6 +53,58 @@ def test_cancel_after_call(client: TestClient) -> None:
     cancelled = client.post(f"/api/v1/tickets/{created.json()['token']}/cancel")
     assert cancelled.json()["status"] == "cancelled"
     assert cancelled.json()["can_cancel"] is False
+
+
+def test_concurrent_calls_one_wins(client: TestClient) -> None:
+    created = join(client, name="Ana")
+    token = created.json()["token"]
+    ticket_id = _id_from_queue(client, "Ana")
+    SessionLocal = client.app.state.SessionLocal
+    db = SessionLocal()
+    try:
+        ticket = db.get(WaitTicket, ticket_id)
+        assert ticket is not None
+        restaurant_id = ticket.restaurant_id
+    finally:
+        db.close()
+
+    barrier = threading.Barrier(2)
+    codes: list[int] = []
+
+    def once() -> None:
+        session = SessionLocal()
+        try:
+            barrier.wait(timeout=5)
+            try:
+                call_ticket(session, restaurant_id, ticket_id)
+                codes.append(200)
+            except TicketError as err:
+                codes.append(err.status_code)
+        finally:
+            session.close()
+
+    threads = [threading.Thread(target=once), threading.Thread(target=once)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(codes) == [200, 409]
+    body = client.get(f"/api/v1/tickets/{token}").json()
+    assert body["status"] == "called"
+    db = SessionLocal()
+    try:
+        called = db.scalar(
+            select(func.count(WaitTicket.id)).where(
+                WaitTicket.id == ticket_id,
+                WaitTicket.status == "called",
+            )
+        )
+        jobs = db.scalar(select(func.count(Job.id)).where(Job.type == "whatsapp_call"))
+    finally:
+        db.close()
+    assert called == 1
+    assert jobs == 0
 
 
 def test_call_unknown_ticket(client: TestClient) -> None:

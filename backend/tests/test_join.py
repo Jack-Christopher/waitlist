@@ -1,10 +1,13 @@
+import uuid
 from pathlib import Path
 
+import httpx
 from fastapi.testclient import TestClient
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateTable
 
-from app.main import create_app
-from app.services.whatsapp import RejectAllWhatsAppChecker
-from tests.conftest import join, make_settings
+from app.models import Restaurant, WaitTicket
+from tests.conftest import auth_header, join
 
 
 def test_join_assigns_positions(client: TestClient) -> None:
@@ -61,10 +64,76 @@ def test_device_throttle(client: TestClient) -> None:
     assert statuses[3] == 429
 
 
-def test_whatsapp_check_can_block_join(tmp_path: Path) -> None:
-    app = create_app(make_settings(tmp_path, whatsapp_check_enabled=True))
-    app.state.whatsapp_checker = RejectAllWhatsAppChecker()
-    with TestClient(app) as client:
-        response = join(client)
-        assert response.status_code == 422
-        assert response.json()["detail"] == "phone_without_whatsapp"
+def test_join_stores_e164(client: TestClient) -> None:
+    response = join(client, national="612 345 678", country="+34")
+    assert response.status_code == 201
+    queue = client.get("/api/v1/host/queue", headers=auth_header(client))
+    assert queue.status_code == 200
+    assert queue.json()["waiting"][0]["phone_e164"] == "+34612345678"
+
+
+def test_active_phone_unique_per_restaurant_until_cancel(client: TestClient) -> None:
+    first = join(client)
+    assert first.status_code == 201
+    duplicate = join(client, device="device-test-0002")
+    assert duplicate.status_code == 409
+    assert duplicate.json()["detail"] == "phone_already_in_queue"
+
+    SessionLocal = client.app.state.SessionLocal
+    db = SessionLocal()
+    try:
+        db.add(Restaurant(slug="otro", name="Otro local", timezone="America/Lima"))
+        db.commit()
+    finally:
+        db.close()
+
+    other = client.post(
+        "/api/v1/restaurants/otro/tickets",
+        json={
+            "display_name": "Ana",
+            "country_code": "+34",
+            "national_number": "612345678",
+            "party_size": 2,
+            "device_id": "device-test-0004",
+        },
+    )
+    assert other.status_code == 201
+
+    assert client.post(f"/api/v1/tickets/{first.json()['token']}/cancel").status_code == 200
+    again = join(client, device="device-test-0003")
+    assert again.status_code == 201
+
+
+def test_guest_url_uses_opaque_token(client: TestClient) -> None:
+    created = join(client)
+    assert created.status_code == 201
+    token = created.json()["token"]
+    uuid.UUID(token)
+    assert "612345678" not in token
+    by_phone = client.get("/api/v1/tickets/+34612345678")
+    assert by_phone.status_code == 404
+    by_token = client.get(f"/api/v1/tickets/{token}")
+    assert by_token.status_code == 200
+    assert "phone_e164" not in by_token.json()
+
+
+def test_join_does_not_call_whatsapp_http(client: TestClient, monkeypatch) -> None:
+    def fail_get(*_args, **_kwargs):
+        raise AssertionError("whatsapp http")
+
+    monkeypatch.setattr(httpx.Client, "get", fail_get)
+    monkeypatch.setattr(httpx.AsyncClient, "get", fail_get)
+    response = join(client, national="612345681", device="device-test-0099")
+    assert response.status_code == 201
+
+
+def test_postgres_ddl_unique_is_not_a_partial_index() -> None:
+    ddl = Path(__file__).resolve().parents[1].joinpath("ddl", "postgres_active_phone.sql").read_text()
+    create_unique = ddl.upper().split("CREATE UNIQUE", 1)[1]
+    assert "ACTIVE_PHONE" in ddl.upper()
+    assert "RESTAURANT_ID" in ddl.upper()
+    assert "WHERE" not in create_unique
+
+    compiled = str(CreateTable(WaitTicket.__table__).compile(dialect=postgresql.dialect()))
+    assert "active_phone" in compiled
+    assert "uq_wait_tickets_restaurant_active_phone" in compiled

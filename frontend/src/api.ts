@@ -53,7 +53,6 @@ const DETAIL_MESSAGES: Record<string, string> = {
   invalid_token: "La sesión expiró. Vuelve a entrar.",
   phone_already_in_queue:
     "Ese teléfono ya está en la cola. No puedes usarlo de nuevo hasta que salga. Si ya te anotaste, vuelve a abrir el enlace de tu turno.",
-  phone_without_whatsapp: "Ese número no tiene WhatsApp vinculado.",
   too_many_join_attempts: "Demasiados registros desde este dispositivo o red. Prueba más tarde.",
   too_many_login_attempts: "Demasiados intentos de inicio de sesión. Espera un momento.",
   invalid_phone: "Revisa el código de país y el número.",

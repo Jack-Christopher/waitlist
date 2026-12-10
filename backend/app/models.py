@@ -1,7 +1,7 @@
 import enum
 from datetime import datetime
 
-from sqlalchemy import DateTime, Float, ForeignKey, Index, Integer, String, Text, text
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -51,12 +51,10 @@ class HostUser(Base):
 class WaitTicket(Base):
     __tablename__ = "wait_tickets"
     __table_args__ = (
-        Index(
-            "uq_wait_tickets_active_phone",
+        UniqueConstraint(
             "restaurant_id",
-            "phone_e164",
-            unique=True,
-            sqlite_where=text("status IN ('waiting', 'called', 'on_the_way')"),
+            "active_phone",
+            name="uq_wait_tickets_restaurant_active_phone",
         ),
     )
 
@@ -65,6 +63,9 @@ class WaitTicket(Base):
     restaurant_id: Mapped[int] = mapped_column(ForeignKey("restaurants.id"), index=True)
     display_name: Mapped[str] = mapped_column(String(80))
     phone_e164: Mapped[str] = mapped_column(String(20), index=True)
+    # E.164 while waiting/called/on_the_way; NULL once the ticket leaves the active set.
+    # NULL does not collide in PostgreSQL or SQLite, so seated/cancelled/no_show can rejoin.
+    active_phone: Mapped[str | None] = mapped_column(String(20), nullable=True)
     party_size: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(32), index=True, default=TicketStatus.waiting.value)
     sort_order: Mapped[float] = mapped_column(Float)

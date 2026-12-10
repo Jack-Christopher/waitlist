@@ -5,14 +5,13 @@ from zoneinfo import ZoneInfo
 
 import phonenumbers
 from phonenumbers import NumberParseException
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import Settings
-from app.models import ACTIVE_STATUSES, Restaurant, TicketStatus, WaitTicket, WaitTimeSample
+from app.models import Restaurant, TicketStatus, WaitTicket, WaitTimeSample
 from app.seed import ensure_utc, utcnow
-from app.services import notifications
 from app.services.queue import next_sort_order, ticket_payload, waiting_position
 from app.services.maintenance import apply_queue_maintenance
 from app.services.queue import reorder_waiting
@@ -22,7 +21,6 @@ from app.services.throttle import (
     assert_ip_allowed,
     record_join_attempt,
 )
-from app.services.whatsapp import WhatsAppChecker
 
 
 class TicketError(Exception):
@@ -66,18 +64,6 @@ def _get_ticket_by_token(db: Session, token: str) -> WaitTicket:
     return ticket
 
 
-def _get_ticket_for_host(db: Session, restaurant_id: int, ticket_id: int) -> WaitTicket:
-    ticket = db.scalar(
-        select(WaitTicket).where(
-            WaitTicket.id == ticket_id,
-            WaitTicket.restaurant_id == restaurant_id,
-        )
-    )
-    if ticket is None:
-        raise TicketError("ticket_not_found", 404)
-    return ticket
-
-
 def _record_wait_sample(db: Session, ticket: WaitTicket) -> None:
     end = ensure_utc(ticket.responded_at or ticket.called_at or ticket.joined_at)
     start = ensure_utc(ticket.joined_at)
@@ -94,10 +80,14 @@ def _record_wait_sample(db: Session, ticket: WaitTicket) -> None:
     )
 
 
-async def join_queue(
+def _active_phone_conflict(exc: IntegrityError) -> bool:
+    message = str(getattr(exc, "orig", exc)).lower()
+    return "active_phone" in message or "uq_wait_tickets_restaurant_active_phone" in message
+
+
+def join_queue(
     db: Session,
     settings: Settings,
-    checker: WhatsAppChecker,
     slug: str,
     display_name: str,
     country_code: str,
@@ -115,24 +105,12 @@ async def join_queue(
     except ThrottledError as exc:
         raise TicketError("too_many_join_attempts", 429) from exc
 
-    if settings.whatsapp_check_enabled and not await checker.has_whatsapp(phone):
-        raise TicketError("phone_without_whatsapp", 422)
-
-    existing = db.scalar(
-        select(WaitTicket).where(
-            WaitTicket.restaurant_id == restaurant.id,
-            WaitTicket.phone_e164 == phone,
-            WaitTicket.status.in_(ACTIVE_STATUSES),
-        )
-    )
-    if existing is not None:
-        raise TicketError("phone_already_in_queue", 409)
-
     ticket = WaitTicket(
         public_token=str(uuid.uuid4()),
         restaurant_id=restaurant.id,
         display_name=display_name.strip(),
         phone_e164=phone,
+        active_phone=phone,
         party_size=party_size,
         status=TicketStatus.waiting.value,
         sort_order=next_sort_order(db, restaurant.id),
@@ -146,7 +124,9 @@ async def join_queue(
         db.commit()
     except IntegrityError as exc:
         db.rollback()
-        raise TicketError("phone_already_in_queue", 409) from exc
+        if _active_phone_conflict(exc):
+            raise TicketError("phone_already_in_queue", 409) from exc
+        raise
     db.refresh(ticket)
     return ticket_payload(db, ticket)
 
@@ -159,24 +139,67 @@ def get_ticket(db: Session, settings: Settings, token: str) -> dict:
     return payload
 
 
+def _transition(
+    db: Session,
+    ticket_id: int,
+    restaurant_id: int,
+    expected: tuple[str, ...],
+    values: dict,
+) -> int:
+    rows = db.execute(
+        update(WaitTicket)
+        .where(
+            WaitTicket.id == ticket_id,
+            WaitTicket.restaurant_id == restaurant_id,
+            WaitTicket.status.in_(expected),
+        )
+        .values(**values)
+        .returning(WaitTicket.id)
+    ).all()
+    return len(rows)
+
+
 def cancel_ticket(db: Session, token: str) -> dict:
     ticket = _get_ticket_by_token(db, token)
-    if ticket.status not in (TicketStatus.waiting.value, TicketStatus.called.value):
+    now = utcnow()
+    updated = _transition(
+        db,
+        ticket.id,
+        ticket.restaurant_id,
+        (TicketStatus.waiting.value, TicketStatus.called.value),
+        {
+            "status": TicketStatus.cancelled.value,
+            "cancelled_at": now,
+            "active_phone": None,
+        },
+    )
+    if updated == 0:
+        db.rollback()
         raise TicketError("invalid_transition", 409)
-    ticket.status = TicketStatus.cancelled.value
-    ticket.cancelled_at = utcnow()
     db.commit()
+    db.expire(ticket)
     db.refresh(ticket)
     return ticket_payload(db, ticket)
 
 
 def confirm_ticket(db: Session, token: str) -> dict:
     ticket = _get_ticket_by_token(db, token)
-    if ticket.status != TicketStatus.called.value:
-        raise TicketError("invalid_transition", 409)
     now = utcnow()
-    ticket.status = TicketStatus.on_the_way.value
-    ticket.responded_at = now
+    updated = _transition(
+        db,
+        ticket.id,
+        ticket.restaurant_id,
+        (TicketStatus.called.value,),
+        {
+            "status": TicketStatus.on_the_way.value,
+            "responded_at": now,
+        },
+    )
+    if updated == 0:
+        db.rollback()
+        raise TicketError("invalid_transition", 409)
+    db.expire(ticket)
+    db.refresh(ticket)
     _record_wait_sample(db, ticket)
     db.commit()
     db.refresh(ticket)
@@ -184,14 +207,32 @@ def confirm_ticket(db: Session, token: str) -> dict:
 
 
 def call_ticket(db: Session, restaurant_id: int, ticket_id: int) -> dict:
-    ticket = _get_ticket_for_host(db, restaurant_id, ticket_id)
-    if ticket.status != TicketStatus.waiting.value:
+    now = utcnow()
+    updated = _transition(
+        db,
+        ticket_id,
+        restaurant_id,
+        (TicketStatus.waiting.value,),
+        {
+            "status": TicketStatus.called.value,
+            "called_at": now,
+        },
+    )
+    if updated == 0:
+        db.rollback()
+        found = db.scalar(
+            select(WaitTicket.id).where(
+                WaitTicket.id == ticket_id,
+                WaitTicket.restaurant_id == restaurant_id,
+            )
+        )
+        if found is None:
+            raise TicketError("ticket_not_found", 404)
         raise TicketError("invalid_transition", 409)
-    ticket.status = TicketStatus.called.value
-    ticket.called_at = utcnow()
-    notifications.enqueue_whatsapp_call(ticket.id)
     db.commit()
-    db.refresh(ticket)
+    ticket = db.get(WaitTicket, ticket_id)
+    if ticket is None:
+        raise TicketError("ticket_not_found", 404)
     return {
         "id": ticket.id,
         "status": ticket.status,

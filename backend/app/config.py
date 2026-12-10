@@ -16,7 +16,6 @@ class Settings(BaseSettings):
     restaurant_name: str = "Casa Demo"
     restaurant_timezone: str = "America/Lima"
 
-    whatsapp_check_enabled: bool = False
     join_max_per_device_hour: int = 3
     join_max_per_ip_hour: int = 3
     call_timeout_seconds: int = 600

@@ -1,9 +1,10 @@
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import WaitTicket
+from app.models import Restaurant, WaitTicket
 from app.seed import utcnow
 from app.services.maintenance import expire_stale_called_tickets
 from tests.conftest import auth_header, join
@@ -42,3 +43,38 @@ def test_report_counts_until_now(client: TestClient) -> None:
     assert body["left_without_sitting"] == 1
     assert body["no_shows"] == 1
     assert body["avg_wait_minutes"] is not None
+
+
+def test_report_day_uses_restaurant_timezone(client: TestClient, monkeypatch) -> None:
+    instant = datetime(2026, 11, 27, 2, 30, tzinfo=timezone.utc)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return instant.replace(tzinfo=None)
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr("app.routers.host.datetime", Frozen)
+
+    assert join(client, name="Ana").status_code == 201
+    SessionLocal = client.app.state.SessionLocal
+    db: Session = SessionLocal()
+    try:
+        restaurant = db.scalar(select(Restaurant).where(Restaurant.slug == "demo"))
+        ticket = db.scalar(select(WaitTicket).where(WaitTicket.display_name == "Ana"))
+        assert restaurant is not None and ticket is not None
+        restaurant.timezone = "America/Lima"
+        ticket.joined_at = instant
+        db.commit()
+    finally:
+        db.close()
+
+    headers = auth_header(client)
+    local_day = client.get("/api/v1/host/reports", headers=headers)
+    assert local_day.status_code == 200
+    assert local_day.json()["date"] == "2026-11-26"
+    assert local_day.json()["joined"] == 1
+
+    utc_day = client.get("/api/v1/host/reports", headers=headers, params={"day": "2026-11-27"})
+    assert utc_day.json()["joined"] == 0

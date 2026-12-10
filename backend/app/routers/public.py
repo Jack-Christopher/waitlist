@@ -3,11 +3,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.deps import get_db, get_settings_dep, get_whatsapp_checker
+from app.deps import get_db, get_settings_dep
 from app.models import Restaurant
 from app.schemas import JoinTicketIn, TicketOut
 from app.services.tickets import TicketError, cancel_ticket, confirm_ticket, get_ticket, join_queue
-from app.services.whatsapp import WhatsAppChecker
 
 router = APIRouter(prefix="/api/v1", tags=["public"])
 
@@ -25,20 +24,18 @@ def restaurant_public(slug: str, db: Session = Depends(get_db)) -> dict:
 
 
 @router.post("/restaurants/{slug}/tickets", response_model=TicketOut, status_code=201)
-async def create_ticket(
+def create_ticket(
     slug: str,
     body: JoinTicketIn,
     request: Request,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings_dep),
-    checker: WhatsAppChecker = Depends(get_whatsapp_checker),
 ) -> TicketOut:
     join_ip = request.client.host if request.client else None
     try:
-        payload = await join_queue(
+        payload = join_queue(
             db,
             settings,
-            checker,
             slug=slug,
             display_name=body.display_name,
             country_code=body.country_code,

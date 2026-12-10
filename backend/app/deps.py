@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session, joinedload
 from app.config import Settings
 from app.models import HostUser
 from app.security import decode_access_token
-from app.services.whatsapp import WhatsAppChecker
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -27,10 +26,6 @@ def get_db(request: Request) -> Generator[Session, None, None]:
         raise
     finally:
         db.close()
-
-
-def get_whatsapp_checker(request: Request) -> WhatsAppChecker:
-    return request.app.state.whatsapp_checker
 
 
 def get_current_host(
